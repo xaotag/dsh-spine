@@ -208,6 +208,89 @@ JSON-RPC 2.0，一行一个 JSON 帧。除了请求/响应，服务端会主动�
 
 **出问题时的第一动作**：跑 `spine_doctor`，不要一路试错。
 
+## 为什么 OpenViking 抽不出 experiences / skill（查文档 + 实测结论）
+
+**结论：卡在 `stage`，不在开关。**
+
+### 九个内置记忆类型，分两个阶段
+
+| 类型 | stage | 模板 enabled | 这个部署里能否产出 |
+|---|---|---|---|
+| profile | user（默认） | true | ✅ |
+| preferences | user | true | ✅ |
+| entities | user | true | ✅ |
+| events | user | true | ✅ |
+| **experiences** | **agent** | true | ❌ 被裁掉 |
+| **trajectories** | **agent** | true | ❌ 被裁掉 |
+| cases | 默认 | true | ❌ 被裁掉 |
+| tools | 默认 | true | ❌ |
+| **skills** | — | **false** | ❌ 模板默认关 |
+
+依据：`system_assets/memory/memory_templates/builtin/*.yaml` 里的 `stage:` 字段。
+四个基础类型**没有** `stage` 字段（默认 `user`），`experiences.yaml` 和
+`trajectories.yaml` 明写 `stage: agent`。
+
+### 白名单只收 stage=user 的类型
+
+会话 API 文档原文：
+
+> 可选的顶层 `memory_types` 将抽取限制为指定的 **enabled** memory schema。
+> 包含 `experiences` 时会自动激活 `cases` 和 `trajectories`；
+> 不包含 `experiences` 时，显式传入的 `cases` 和 `trajectories` 会被忽略。
+
+实测：建会话时传
+
+```json
+["profile","preferences","entities","events","experiences"]
+```
+
+API 回显服务端**自动补全**成 7 个（证明这段逻辑生效了）：
+
+```json
+["cases","entities","events","experiences","preferences","profile","trajectories"]
+```
+
+但**提交后**归档里实际生效的是：
+
+```json
+["entities","events","preferences","profile"]
+```
+
+→ `stage=agent` 的三个类型在落盘前被裁掉。
+
+### 试过但没用
+
+| 尝试 | 结果 |
+|---|---|
+| `memory.session_skill_extraction_enabled = true` | 无效：`skills.yaml` 本身 `enabled: false` |
+| `vlm.max_tokens = 32768` | **有效**，但只解决「抽取被截断」；记忆从 139 → 146，仍无 experiences |
+| `agent_evolution.enabled = true` | 无效：提交后白名单仍是四个 |
+| 会话 `memory_policy.memory_types` 含 experiences | 无效：stage=agent 被裁 |
+
+### 要真跑通得改什么
+
+`stage: agent` 的类型属于 Agent 进化路径，默认不参与普通 session commit。
+按文档「部署模板可以扩展或覆盖 Registry」，需要：
+
+1. `memory.custom_templates_dir` 指向自定义模板目录（同名 `memory_type` 覆盖已加载模板）
+2. 在自定义模板里把 experiences / trajectories 的 `stage` 改成 `user`
+
+**没做**：这属于改部署语义，不是调参数，等确认需求再说。
+
+### 记住这个教训
+
+我一开始在 `ov.conf` 的全局开关上折腾了半天，又反复提交想「逼」出 skill ——
+**都在错误的层级**。正确的排查顺序应该是：
+
+```
+先看模板有没有这个类型（enabled / stage）
+  → 再看会话白名单允不允许
+    → 最后才看全局开关
+```
+
+README 前面「踩过的坑」都是行为层面的，这一条是**层级层面**的：
+**开关对了，层不对，照样不出结果。**
+
 ## 踩过的坑（按代价排序）
 
 ### 1. 走错服务，绕了几小时
