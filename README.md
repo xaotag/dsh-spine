@@ -264,7 +264,8 @@ API 回显服务端**自动补全**成 7 个（证明这段逻辑生效了）：
 |---|---|
 | `memory.session_skill_extraction_enabled = true` | 无效：`skills.yaml` 本身 `enabled: false` |
 | `vlm.max_tokens = 32768` | **有效**，但只解决「抽取被截断」；记忆从 139 → 146，仍无 experiences |
-| `agent_evolution.enabled = true` | 无效：提交后白名单仍是四个 |
+| `agent_evolution.enabled = true`（写在 `ov.conf`）| **无效**：那是全局段，这个开关是**账号级**运行时配置 |
+| `PUT /api/v1/admin/agent-evolution {"enabled":true}` | **有效**：白名单 4 → 7（+cases/experiences/trajectories），热生效不用重启 |
 | 会话 `memory_policy.memory_types` 含 experiences | 无效：stage=agent 被裁 |
 
 ### 要真跑通得改什么
@@ -275,7 +276,23 @@ API 回显服务端**自动补全**成 7 个（证明这段逻辑生效了）：
 1. `memory.custom_templates_dir` 指向自定义模板目录（同名 `memory_type` 覆盖已加载模板）
 2. 在自定义模板里把 experiences / trajectories 的 `stage` 改成 `user`
 
-**没做**：这属于改部署语义，不是调参数，等确认需求再说。
+**更正**：上面这段推断错了一半。`stage` 不是拦路的地方 ——
+真正的原因是账号级 `agent_evolution` 开关默认关着，关着时
+`compressor_v3` 会主动 `difference_update(AGENT_EVOLUTION_MEMORY_TYPES)`
+把 cases/experiences/trajectories 剔掉。
+
+账号开关打开后白名单确实变成 7 个，归档里也记下
+`"agent_evolution": {"enabled": true, "skip_reason": null}`。
+
+但 experiences 仍然没写出来。原因在官方「Agent 进化」页：
+
+> The Agent Evolution API reports trajectories **linked to a successful read
+> of a specific Experience**. A read establishes the link...
+> A commit that **produces no trajectories** does not increase the count.
+
+即：**先有 Experience → Agent 读到它 → 才产生 trajectory**。
+我自己灌的排查素材里没有「读某条 Experience 然后照做」这个动作，轨迹无从建立。
+白名单里的 `experiences` 是**写入目标**，不是**输入来源**。真正的自举要靠真实工作先攒出第一条。
 
 ### 记住这个教训
 
