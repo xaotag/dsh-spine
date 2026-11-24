@@ -1,0 +1,257 @@
+# dsh-spine
+
+把 herdr 当成「肌肉」接进 DeepSeek Harness：派任务、撒手、完成时被叫醒，
+并且让任务在手机 Herdr App 里看得见、可以随时接管。
+
+设计隐喻：**脊柱**。反射（bash）是短促的即时反应，肌肉（herdr）是要持续用力、
+能看到、能换手的执行体。中间的神经负责一件事：**醒面完成时叫我。**
+
+---
+
+## 工具
+
+| 工具 | 用途 |
+|---|---|
+| `spine_run` | 起一个执行体。长任务自动撒手，完成时回调 |
+| `spine_send` | 给实体发文本（带回车） |
+| `spine_keys` | 发按键（enter / esc / ctrl+c …） |
+| `spine_read` | 读屏幕（`lines` 控制行数） |
+| `spine_wait` | 等它结束（默认撒手） |
+| `spine_list` | 本体感：有哪些肢体、各是什么状态 |
+| `spine_kill` | 终止实体 |
+| `spine_doctor` | 自检：core 可达、事件订阅、布局可写、登记终端存活 |
+
+---
+
+## 判据：什么时候用肌肉
+
+**唯一的判据是「我此刻要不要等结果」。**
+
+| 情形 | 选择 |
+|---|---|
+| 现在就要这个输出才能决定下一步 | `bash`（同步返回） |
+| 打算转身做别的 | `spine_run`（撒手，完成时叫醒） |
+| 需要真 PTY / 交互（vim、交互式安装器、要敲密码）| `spine_run` |
+| 可能要从手机上看进度或接管 | `spine_run` |
+| 要跑得比这个会话久（DSH 重启后还得活着）| `spine_run` |
+| **拿不准** | `spine_run` —— 选错代价不对称 |
+
+**为什么拿不准就走肌肉**：跑去 bash 选错会丢任务（DSH 一重启进程就没了）；
+跑去 herdr 选错只是多开一个终端。
+
+---
+
+## 三层：可见 · 记忆 · 学习
+
+### 1. 可见（让 App 看得见）
+
+任务要出现在手机 App 里，必须**登记进 `herdr-app` 布局文档**。
+只起终端是不够的 —— 这是最容易漏的一步，细节见
+`~/.dsh/skills/herdr-socket/SKILL.md` 的「App 可见性的完整条件」。
+
+**布局策略**（据 App 的真实几何：space 竖向列表能放很多，tab 横向胶囊容易挤满）：
+
+```
+space  「spine 11-24 08:31」        ← 一轮对话一个，竖向列表里多一行
+  tab   「verify」                  ← 一组相关任务一个
+    block  terminal t3w             ← 窗格，竖向堆叠
+    block  terminal t3x
+  tab   「inspect」                 ← 不相关的任务另开
+    block  terminal t40
+```
+
+**归组规则**（`lib/grouping.js`）：
+
+1. 同 `cwd` + 同命令族 → 并
+2. 同 `cwd` + 同意图 → 并（`verify` = test/build，`ship` = git/docker，`inspect` = net）
+3. 否则 → 新开 tab
+4. 单 tab 最多 4 个窗格
+
+所以 `pnpm test` 和 `pnpm build` 会进同一个 tab（都是 `verify`），
+而 `curl` 会独立门户。
+
+### 2. 记忆（台账）
+
+任务结束时记两处：
+
+**只保留内存台账**（最近 20 条），给本体感摘要和 `spine_list` 用，不进任何长期库。
+
+**曾经推过 OpenViking，已停**（2026-11-24）。原因是推的内容和长期记忆的语义不匹配：
+
+| 问题 | 具体 |
+|---|---|
+| 素材是噪声 | 推「任务跑完 exit=0」，OpenViking 抽成用户偏好文件，内容形如 `Task '热重载测试' result: Success with command 'sleep 120'` |
+| 每轮被注入 | 既浪费 token 又误导判断 |
+| 抽不出经验 | 官方定义 trajectory 是「读某条 Experience 之后的执行过程」，而 Experience 要由**真实工作**积累；一堆 `sleep` 没有目标、没有失败、没有诊断，自然抽不出东西 |
+
+实测：29 个归档、146 条记忆，trajectory / experience / skill **全是 0**。
+
+**将来要接记忆，正确的原料是「出过岔子的过程」**：
+目标 → 尝试 → 失败签名 → 根因 → 修法 → 验证。
+顺风顺水的任务没有可泛化的东西 —— 疼才有信息。
+
+---
+
+## 醒面规则：通知怎么送到我面前
+
+在 herdr 起了任务 → **立刻撒手做别的**，不要盯着等。
+
+判据是「中间需不需要我的手」，不是耗时：
+
+| 情况 | 投递方式 | 效果 |
+|---|---|---|
+| 成功/正常完成 | **`inject`** | 静默注入下一步，**不开新轮次、不唤醒** |
+| 失败/超时 | `steer` | 插到最近一步边界，**唤醒**我停手看现场 |
+
+### 为什么成功用 `inject` 而不是 `followup`
+
+DSH 的 inbox 有三个投递语义（源码 `dsh-agent-loop` 的 `Inbox`）：
+
+```js
+send(message, target, wakeup)                        // 底层
+followup(m) { this.send(m, 'next-turn', true) }      // 开新轮次 + 唤醒
+steer(m)    { this.send(m, 'next-step', true) }      // 下一步 + 唤醒
+inject(m)   { this.send(m, 'next-step', false) }     // 下一步、不唤醒
+```
+
+`followup` 的语义是「**这个成为下一轮唯一的普通消息**」—— 任务跑完就硬造一条新消息、
+开一个新轮次，又吵又贵。
+
+`inject` 才符合「醒面」：面醒好了就摆在那儿，等下一次有动作时自然被看到，
+不需要专门为它开一轮对话。消费顺序也支持这点 —— `claim()` 先取 `next-step` 再取 `next-turn`，
+所以注入的内容一定并进下一次请求。
+
+`agent.inject()` 不唤醒，注入的 context 会在空闲的 inbox 里一直等，
+直到 followup 或 steer 把它带走。
+
+---
+
+## 模块
+
+```
+lib/
+  index.js       插件入口：工具注册、本体感摘要、通知投递
+  spine.js       脊柱核心：肢体注册表、模式判定、监视器、台账
+  protocol.js    Limb 基类、LimbError、状态归一化
+  layout.js      herdr-app 布局登记（space/tab/多窗格）
+  grouping.js    任务相关性判定（决定哪些任务并进同一个 tab）
+  doctor.js      自检：沉默失败点一次查完（只读）
+  limbs/
+    herdr.js     herdr-core 肢体：terminal.* + OSC 7501 上报
+    events.js    事件订阅：events.subscribe 长连接，零轮询
+```
+
+---
+
+## 完成判定：事件驱动，不轮询、不读屏
+
+herdr-core 是 **Unix domain socket**（`unix:///run/user/<uid>/herdr-core/default.sock`），
+JSON-RPC 2.0，一行一个 JSON 帧。除了请求/响应，服务端会主动推 `method: "event"` 通知帧：
+
+```
+{"jsonrpc":"2.0","method":"event","params":{
+  "type":"status","terminal":"t4q","seq":1480,
+  "data":{"reported":true,"status":{"state":"working"}}}}
+```
+
+订阅一次（长连接）就能拿到全部信号：
+
+| 事件类型 | 内容 | 用途 |
+|---|---|---|
+| `created` | 终端建立 | — |
+| `foreground` | 前台进程变化 | 观察在跑什么 |
+| `status` | `{reported, status: {state}}` | **完成判定的首选**（OSC 7501 上报） |
+| `turn` | `{state, turn}` | 回合结束 |
+| `finished` | `{exit_code, reason, signal}` | 进程真退出（非 shell 托管时） |
+| `removed` | — | 终端被删 |
+
+**实现**：`lib/limbs/events.js` 的 `waitForEvent()` 开一次性连接，命中即关。
+`HerdrLimb.watchTerminal()` 三个信号源竞速 —— status=done/error、finished、removed，谁先到算谁。
+
+**为什么不用轮询 + 读屏**（之前的做法）：
+
+| 项 | 轮询读屏 | 事件驱动 |
+|---|---|---|
+| 请求量 | 每秒 2 个（list + read 80 行）| **0** |
+| 完成延迟 | 最多 4 秒（轮询粒度）| **~8ms** |
+| 退出码 | 屏幕正则猜 | **事件直接给** |
+| 屏幕噪音 | 要打 `[spine] 完成 exit=0` 标记 | **不需要** |
+
+实测：3 秒任务，通知在 3008ms 到达。
+
+**一个坑**：`entity.id` 是名字（`id-test`），`entity.address` 才是终端地址（`t4t`）。
+事件通道必须用 **address**，用 id 永远匹配不上。
+
+## 自检：`spine_doctor`
+
+这套系统有几处**沉默失败点** —— 坏了以后表现都很像"没反应"：
+
+| 坏在哪 | 表现 |
+|---|---|
+| socket 不通 | 所有调用超时 |
+| `events.subscribe` 不工作 | **任务照跑，但完成通知永远不来** |
+| `spaces[0]` 不是 home | 安全闸拒绝写入，布局登记全失效 |
+| 登记的终端已 finished | App 里是空壳 |
+
+都不抛异常，只会安静地不工作。所以有了 `spine_doctor`：**只读，一次查完。**
+
+```
+✅ probe      herdr-core 可达（0.1.21，3ms）
+✅ events     订阅正常（seq=1641，快照 40 个终端）
+✅ layout     可写（spaces[0]=home，共 1 个 space）
+✅ registry   没有 spine 布局引用（尚无任务）
+✅ internal   监视中 0 个，台账 0 条
+```
+
+它真的抓到过东西：第一次跑就报出 `架构验收` tab 里 2 个引用指向已结束终端（`t4w`/`t4z`），
+正是 App 里看得到的"空壳"。
+
+**出问题时的第一动作**：跑 `spine_doctor`，不要一路试错。
+
+## 踩过的坑（按代价排序）
+
+### 1. 走错服务，绕了几小时
+
+`~/.config/herdr/herdr.sock`（TUI）看起来像「那个 herdr 的 socket」，
+但**手机 App 认的是 `/run/user/<uid>/herdr-core/default.sock`**。
+
+一度把整个肢体改成走 TUI 的 `pane.*`，还建了真的 workspace/pane ——
+结果 App 更加看不到。**TUI 那条树 App 根本不读。**
+
+### 2. 起了终端但没登记，App 里没有位置
+
+`terminal.run` 出来的终端 `pane_id` / `workspace_id` 都是空的，
+不在 `herdr-app` 文档的 space/tab 树里。App 渲染的是那棵树。
+
+### 3. OSC 状态上报两种写法都不对
+
+- 格式：只有 `state=working` 被解析，`working` / `state:working` 全部无效
+- 执行方式：必须走脚本文件，`bash -lc "..."` 会被参数拆解、命令根本不执行
+
+### 4. 中文任务名直接被拒
+
+herdr 的 `name` 只收 ASCII、1-32 字符、不能形似终端 id、且活终端不能重名。
+`safeName()` 做 ASCII 化（中文塌空时加时间戳保唯一），人看的标签另放 tab 名和终端标题。
+
+### 5. 顺手清 space 时把 `home` 也删了
+
+`hc-layout` 每 5 分钟跑一次，代码里写死操作 `spaces[0]` 并整体替换它的 tabs。
+所以自建 space 一律追加到末尾，写入前校验 `spaces[0].name === 'home'`，
+不是就放弃写入。
+
+### 6. 以为插件能热重载
+
+DSH 的热重载（`dsh-client-hmr`，轮询 500ms）只覆盖 **Web 前端**产物。
+**host 插件改完必须重启 `dsh-web`** —— 实测：改完代码后同名任务仍然报重名，
+说明改动没生效。
+
+---
+
+## 已知限制
+
+| 限制 | 影响 | 备注 |
+|---|---|---|
+| space 按**时间窗**（15 分钟）分轮，不是精确 turn 号 | 一轮聊太久才派第二个任务会被分成两个 space | `ctx.on('session/event')` 订阅 `turn/start` 实测收不到（无报错）；要精确得注入 `sessionProjections` 走 `turnBoundaryOf()` |
+| ~~任务跑完窗格变空~~ | 已解决 | 终端托管长驻 shell（`argv: ['bash','-l']` + `terminal.send`），命令跑完终端仍 `live`，App 持续渲染 |
+| 台账进 OpenViking 可能被丢弃 | 跨会话召回不稳 | 抽取策略认为单条任务流水不算可复用知识 |
+| 任务完成后从 App 的 **Inbox** 消失 | 不影响翻屏：space/tab 结构和终端都还在 | **刻意行为**：回到 shell 提示符时 core 会清除语义状态，Inbox 只显示有状态的终端。挂住前台（`read -r _`）能留住 `done`，但终端就不能当 shell 用了 —— 按官方行为走，别挂 |

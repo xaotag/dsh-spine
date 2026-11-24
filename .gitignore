@@ -1,0 +1,22 @@
+# 依赖（peerDeps 由 DSH profile 提供，不装本地）
+node_modules/
+pnpm-lock.yaml
+
+# 临时探针与测试脚本：都是排查时随手写的，不属于项目
+t[0-9]*.mjs
+*.probe.mjs
+
+# 备份文件
+*.bak
+*.bak.*
+*.orig
+*.rej
+
+# 运行时产物
+/tmp/
+*.log
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,13 @@
+{
+  "name": "@local/dsh-spine",
+  "version": "0.1.0",
+  "description": "DSH 脊柱插件：把 herdr 等外部执行器变成可插拔肢体。揉面同步、醒面撒手、完成唤醒、本体感常驻。",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": { ".": "./lib/index.js", "./package.json": "./package.json" },
+  "files": ["lib", "cordis.patch.yml", "README.md"],
+  "engines": { "node": ">=22.19.0", "dsh": ">=0.2.1-rc.2 <0.3.0" },
+  "peerDependencies": { "@deepseek-ai/dsh-tools": "*" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

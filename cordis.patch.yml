@@ -1,0 +1,5 @@
+# dsh-spine bundle patch — 只挂插件本体。
+# 肢体由插件代码内部 attach，新增肢体不需要改这里。
+- insert:
+    - id: dsh-spine
+      name: '@local/dsh-spine'
