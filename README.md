@@ -233,15 +233,20 @@ $ cat a.json  ✅ 放行
 - `timeout 10 pnpm i`（用户自己限时了）→ 放行
 - `pnpm test`（可能很快）→ 放行
 
-### 关掉
+### 关掉拦截（bash 本身永远可用）
 
-在 `cordis.patch.yml` 里：
+**注意这里关的是「拦截」，不是 bash。** bash 是最快的反射 ——
+几毫秒返回的东西走 herdr 反而是浪费，所以 bash 工具没有任何理由关掉。
+
+只在你嫌拦截烦时，把规则关掉：
 
 ```yaml
 config:
   guard:
-    bash: false
+    enabled: false
 ```
+
+关掉后 bash 恢复原样：长命令照跑，超时转后台。
 
 ## 自检：`spine_doctor`
 
