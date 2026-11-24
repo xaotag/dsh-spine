@@ -182,43 +182,88 @@ JSON-RPC 2.0，一行一个 JSON 帧。除了请求/响应，服务端会主动�
 **一个坑**：`entity.id` 是名字（`id-test`），`entity.address` 才是终端地址（`t4t`）。
 事件通道必须用 **address**，用 id 永远匹配不上。
 
-## 拦截：把会阻塞的 bash 推回肌肉
+## 拦截：两道防线
 
-挂 `tools/pre-execute`（waterfall），在命令真正执行**之前**判定形态。
+拦住长命令要防两种东西：**明摆着要等**的，和**看着不像、其实很久**的。
+对应两道，独立生效。
 
-### 为什么必须事前判定
+```
+命令 → [第一道: pre-execute 看形态] → deny，模型改投 spine_run
+              ↓ 形态没识别出来，放行
+       [第二道: tools/execute 计时]  → 8 秒到，掐断，模型改投 spine_run
+              ↓ 8 秒内跑完
+           正常返回
+```
 
-`pre-execute` 跑在执行前，**看不到耗时**，所以判据只能是命令长什么样。
-这反而更好 —— 不用白跑 15 秒等超时：
+### 第一道：事前看形态（`tools/pre-execute`）
+
+跑在执行前，**看不到耗时**，所以判据只能是命令长什么样。
+这反而更好 —— 不用白跑 8 秒等超时。
 
 | 看到 | 就知道 |
 |---|---|
+| `sleep` 任意秒数 | 明摆着要等 |
+| `timeout N ...` | 明摆着预期会久 |
 | `tail -f` / `journalctl -f` / `docker logs -f` | 永不退出 |
 | `vim` / `top` / `less` | 要真 PTY |
-| `sleep ≥10` | 纯等待 |
 | `pnpm install` / `cargo build` / `make` | 耗时不可预测 |
 | `docker build` / `git clone` | 大小与网络不定 |
 
-而且 DSH 的 bash 超时后**默认转后台**（`promoteOnTimeout` 默认 true），
-不是杀掉 —— 长命令会悄悄变成 job，占资源又容易忘。事前拒绝更干净。
+**`sleep` 和 `timeout` 是字面量拦截，不看秒数。** 理由：
+`sleep 1` 也照样白等一次工具往返；而 `timeout 30 cmd` 的字面意思是
+「我预期这条命令会久」—— 那正是该交给 spine 的时机，不是该豁免的信号。
+
+> 这里有个观点修正：早先 `timeout N` 是放在**豁免**里的（当成
+> 「用户已经自己限时了」）。方向反了 —— 显式写 timeout 恰恰说明
+> 预期会久。已移除豁免。
+
+### 第二道：8 秒硬掐断（`tools/execute`）
+
+形态没识别出来、但实际跑很久的漏网之鱼，靠这道兜。
+
+**配置路线全部堵死**，逐条记下来免得再试：
+
+- `bash-sandbox.timeoutMs = 8000` 确实生效 —— 但它只决定「等多久」
+- 决定「等到了怎么办」的是 `tool-bash` 的 `promoteOnTimeout`，而它：
+  1. 在 `apply()` 时求值进闭包，运行时改不了
+  2. 只能走配置，但顶层 `tool-bash` 是 `disabled: true`；真正跑的是
+     agent 容器 `config.plugins` 里每个 agent 各一份的嵌套条目，而 patch
+     的 `buildMap` 只递归 `group`（`config` 是数组那种），打不到 `plugins` 里的
+- 结果：到点先注册成 job（`onExpiry:"none"`，**根本不会 kill**），再等，
+  等待超了就 promote 成后台 job —— 长了腿溜走，还占着资源
+
+所以改用 `tools/execute` 替换 `exec.signal`（文档明说 wrapper 可以改
+signal，`dispatch` 会把它和调用方 signal 融合），挂 `killAfterMs` 定时器
+`abort`，bash 收到取消自己收尾，进程被杀，**不留后台 job**。
+
+```yaml
+config:
+  guard:
+    killAfterMs: 8000   # 默认 8000；设 0 关闭第二道
+```
 
 ### 实测
 
 ```bash
-$ tail -f /home/ecs-user/.dsh/web.log
-Error: 这条命令会长时间阻塞，改用 spine_run 派出去。
-命中规则：follow（跟随输出（-f），永不退出）
+$ sleep 5; echo hi
+Error: 等待本身不需要占着对话窗口 —— 用 spine_run 起一个后台终端等，等完它会叫你。
+命中规则：sleep（显式等待：属于睡面，不该占着对话）
 用法：spine_run({ cmd: "...", cwd: "...", name: "..." })
 
-$ sleep 30
-Error: ... 命中规则：sleep-long（长时间等待，没有看的必要）
+$ timeout 3 ls
+Error: 你在用 timeout 包裹命令，说明预期它耗时长；那就直接交给 spine。
+命中规则：timeout-wrapper（用 timeout 包裹说明预期耗时长）
 
-$ sleep 5     ✅ 放行
+$ python3 -c "import time; time.sleep(20)"
+Error: 这条命令跑了 8000ms 还没结束，已掐断（不留后台 job）。
+改用 spine_run 派出去 —— 会撒手，完成时通知，手机上也能看进度。
+
 $ git status  ✅ 放行
 $ cat a.json  ✅ 放行
+$ echo hi     ✅ 放行
 ```
 
-### 两条硬约束
+### 两条硬约束（第一道）
 
 1. **全同步，不 await** —— 每次工具调用都经过这里，加 IO 就是给所有操作加延迟
 2. **放行必须 `return next()`** —— waterfall 里不返回会掐断整条链，其他插件的判断全失效
@@ -228,10 +273,21 @@ $ cat a.json  ✅ 放行
 误拒一条真该同步跑的短命令，比漏掉一条长命令更烦人。所以：
 
 - `tail -n 20`（不跟随）→ 放行
-- `sleep 5` → 放行
-- `npm run build &`（用户自己后台化了）→ 放行
-- `timeout 10 pnpm i`（用户自己限时了）→ 放行
+- `nohup sleep 30 &`（用户自己脱离/后台化了）→ 放行
+- `go build --version` / `make --help`（只是打印版本）→ 放行
 - `pnpm test`（可能很快）→ 放行
+- 模型显式传 `run_in_background: true` → 放行（两道防线都让路，
+  它没有「前台等待」这回事）
+
+### 已知副作用
+
+拦截是**纯字面量**匹配，不理解上下文。所以：
+
+- commit message / 文档里出现 `sleep`、`timeout` 字样，会让那条 `git commit` 被拒
+  —— 改用 `git commit -F <文件>`
+- heredoc 内容里出现这些词，同样会被拒
+
+这是刻意的取舍：宁可误拒（换写法就行），也不放过真的长等待。
 
 ### 关掉拦截（bash 本身永远可用）
 
@@ -246,7 +302,7 @@ config:
     enabled: false
 ```
 
-关掉后 bash 恢复原样：长命令照跑，超时转后台。
+关掉后两道防线一起失效：bash 恢复原样，长命令照跑，超时转后台。
 
 ## 自检：`spine_doctor`
 
