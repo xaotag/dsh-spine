@@ -182,6 +182,67 @@ JSON-RPC 2.0，一行一个 JSON 帧。除了请求/响应，服务端会主动�
 **一个坑**：`entity.id` 是名字（`id-test`），`entity.address` 才是终端地址（`t4t`）。
 事件通道必须用 **address**，用 id 永远匹配不上。
 
+## 拦截：把会阻塞的 bash 推回肌肉
+
+挂 `tools/pre-execute`（waterfall），在命令真正执行**之前**判定形态。
+
+### 为什么必须事前判定
+
+`pre-execute` 跑在执行前，**看不到耗时**，所以判据只能是命令长什么样。
+这反而更好 —— 不用白跑 15 秒等超时：
+
+| 看到 | 就知道 |
+|---|---|
+| `tail -f` / `journalctl -f` / `docker logs -f` | 永不退出 |
+| `vim` / `top` / `less` | 要真 PTY |
+| `sleep ≥10` | 纯等待 |
+| `pnpm install` / `cargo build` / `make` | 耗时不可预测 |
+| `docker build` / `git clone` | 大小与网络不定 |
+
+而且 DSH 的 bash 超时后**默认转后台**（`promoteOnTimeout` 默认 true），
+不是杀掉 —— 长命令会悄悄变成 job，占资源又容易忘。事前拒绝更干净。
+
+### 实测
+
+```bash
+$ tail -f /home/ecs-user/.dsh/web.log
+Error: 这条命令会长时间阻塞，改用 spine_run 派出去。
+命中规则：follow（跟随输出（-f），永不退出）
+用法：spine_run({ cmd: "...", cwd: "...", name: "..." })
+
+$ sleep 30
+Error: ... 命中规则：sleep-long（长时间等待，没有看的必要）
+
+$ sleep 5     ✅ 放行
+$ git status  ✅ 放行
+$ cat a.json  ✅ 放行
+```
+
+### 两条硬约束
+
+1. **全同步，不 await** —— 每次工具调用都经过这里，加 IO 就是给所有操作加延迟
+2. **放行必须 `return next()`** —— waterfall 里不返回会掐断整条链，其他插件的判断全失效
+
+### 边界：宁可漏，不可错杀
+
+误拒一条真该同步跑的短命令，比漏掉一条长命令更烦人。所以：
+
+- `tail -n 20`（不跟随）→ 放行
+- `sleep 5` → 放行
+- `npm run build &`（用户自己后台化了）→ 放行
+- `timeout 10 pnpm i`（用户自己限时了）→ 放行
+- `pnpm test`（可能很快）→ 放行
+
+### 关掉
+
+在 `cordis.patch.yml` 里：
+
+```yaml
+config:
+  guard:
+    bash: false
+```
+
 ## 自检：`spine_doctor`
 
 这套系统有几处**沉默失败点** —— 坏了以后表现都很像"没反应"：
