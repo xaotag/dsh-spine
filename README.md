@@ -14,12 +14,14 @@
 |---|---|
 | `spine_run` | 起一个执行体。长任务自动撒手，完成时回调 |
 | `spine_send` | 给实体发文本（带回车） |
-| `spine_keys` | 发按键（enter / esc / ctrl+c …） |
 | `spine_read` | 读屏幕（`lines` 控制行数） |
 | `spine_wait` | 等它结束（默认撒手） |
 | `spine_list` | 本体感：有哪些肢体、各是什么状态 |
 | `spine_kill` | 终止实体 |
 | `spine_doctor` | 自检：core 可达、事件订阅、布局可写、登记终端存活 |
+
+> **在这个仓库里改代码，先读 [AGENT.md](./AGENT.md)** —— 那份是实现视角：
+> 挂了哪几个扩展点、每条的红线、踩过的坑、为什么某些看起来更简单的做法不成立。
 
 ---
 
@@ -182,56 +184,152 @@ JSON-RPC 2.0，一行一个 JSON 帧。除了请求/响应，服务端会主动�
 **一个坑**：`entity.id` 是名字（`id-test`），`entity.address` 才是终端地址（`t4t`）。
 事件通道必须用 **address**，用 id 永远匹配不上。
 
-## 拦截：把会阻塞的 bash 推回肌肉
+## 拦截：一个反射 + 一个计时器
 
-挂 `tools/pre-execute`（waterfall），在命令真正执行**之前**判定形态。
+```
+命令 → [反射: pre-execute 看字面量] → deny，模型改投 spine_run
+              ↓ 不是 sleep / timeout，放行
+       [计时器: tools/execute]  → 8 秒到，掐断，模型改投 spine_run
+              ↓ 8 秒内跑完
+           正常返回
+```
 
-### 为什么必须事前判定
+### 反射：只拦两个（`tools/pre-execute`）
 
-`pre-execute` 跑在执行前，**看不到耗时**，所以判据只能是命令长什么样。
-这反而更好 —— 不用白跑 15 秒等超时：
+**只有 `sleep` 和 `timeout`。** 不看秒数，出现就拦。
 
-| 看到 | 就知道 |
+| 看到 | 为什么拦 |
 |---|---|
-| `tail -f` / `journalctl -f` / `docker logs -f` | 永不退出 |
-| `vim` / `top` / `less` | 要真 PTY |
-| `sleep ≥10` | 纯等待 |
-| `pnpm install` / `cargo build` / `make` | 耗时不可预测 |
-| `docker build` / `git clone` | 大小与网络不定 |
+| `sleep` 任意秒数 | 明摆着在等。等 1 秒也是白占一次工具往返，而且必然先耗满 8 秒再被掐断、再改道，纯属绕圈 |
+| `timeout N ...` | 显式写 timeout 的字面意思就是「我预期它久」。既然预期会久，一开始就该交给 spine |
 
-而且 DSH 的 bash 超时后**默认转后台**（`promoteOnTimeout` 默认 true），
-不是杀掉 —— 长命令会悄悄变成 job，占资源又容易忘。事前拒绝更干净。
+**为什么不拦别的**：早先这里挂了十几条 —— `pnpm install`、`cargo build`、
+`make`、`docker build`、`git clone`、`tail -f`、`watch`、`vim` …… 试图靠
+命令长什么样预测它会不会久。实践下来既不可靠又招人烦：
+
+- **不可靠**：`pnpm install` 有缓存时 2 秒就完，`make` 增量编译也是。
+  按名字猜耗时，猜错的代价是模型被迫多绕一轮。
+- **没必要**：8 秒掐断看的是**实际耗时**，不是名字 —— 那才是真正的判据。
+
+所以现在的分工：反射管「明摆着在等」的两种写法，其余全部交给计时器。
+
+> 观点修正：早先 `timeout N` 是放在**豁免**里的（当成「用户已经自己限时了」）。
+> 方向反了 —— 显式写 timeout 恰恰说明预期会久。已翻过来。
+
+### 计时器：8 秒硬掐断（`tools/execute`）
+
+除了上面两种写法，**其他命令一律先跑**，跑超过 8 秒才掐断。
+
+这样 `pnpm install` 有缓存就正常返回（2 秒），真的装了很久才被掐 ——
+判据是实际耗时，不需要事先猜。
+
+**配置路线全部堵死**，逐条记下来免得再试：
+
+- `bash-sandbox.timeoutMs = 8000` 确实生效 —— 但它只决定「等多久」
+- 决定「等到了怎么办」的是 `tool-bash` 的 `promoteOnTimeout`，而它：
+  1. 在 `apply()` 时求值进闭包，运行时改不了
+  2. 只能走配置，但顶层 `tool-bash` 是 `disabled: true`；真正跑的是
+     agent 容器 `config.plugins` 里每个 agent 各一份的嵌套条目，而 patch
+     的 `buildMap` 只递归 `group`（`config` 是数组那种），打不到 `plugins` 里的
+- 结果：到点先注册成 job（`onExpiry:"none"`，**根本不会 kill**），再等，
+  等待超了就 promote 成后台 job —— 长了腿溜走，还占着资源
+
+所以改用 `tools/execute` 替换 `exec.signal`（文档明说 wrapper 可以改
+signal，`dispatch` 会把它和调用方 signal 融合），挂 `killAfterMs` 定时器
+`abort`，bash 收到取消自己收尾，进程被杀，**不留后台 job**。
+
+```yaml
+config:
+  guard:
+    killAfterMs: 8000   # 默认 8000；设 0 关闭计时器
+```
+
+### 掐断之后：残留释放
+
+掐断解决「进程还在跑」，**没解决「磁盘上留下了什么」**。这是两个问题。
+
+实测（2026-11-25）：掐断一个 `git clone` 后目标目录留下了空壳，
+重跑同一条命令会被
+
+```
+fatal: destination path 'x' already exists and is not an empty directory.
+```
+
+直接挡死 —— 命令没跑完，重跑又进不去，人就卡在那里了。构建更隐蔽：
+半装的 `node_modules`、写了一半的 `target/`，下次基于半损状态继续，
+报错信息完全不相关。
+
+**做法是检测 + 告知，不是自动删。** 粗暴删除比残留更危险：
+
+- clone 的目标可能用户本来就有东西
+- 用户可能 `cd` 去了别处、或写的是 `~/data`
+- 删掉 `.cargo` / `target/` 要重新下几百 MB，比残留更慢
+
+所以：启动前给工作目录拍一层浅快照，掐断后再拍一次，比对出新增/变化的
+条目；命中 `.git` / `node_modules` / `target` / `dist` / `.venv` 这类
+「半成品标记」的重点标出来，并给出**可直接执行的清理命令**。
+
+```
+这条命令跑了 8000ms 还没结束，已掐断（进程本身已终止，不留后台 job）。
+
+⚠ 工作目录里留下了可能是半成品的条目：target
+  它们会让**重跑同一条命令**失败（例如 git 报 "already exists and is not an empty directory"，
+  或构建基于半损状态继续）。重跑前先清掉：
+    rm -rf /tmp/proj/target
+
+长任务改用 spine_run 派出去 —— 会撒手，完成时通知，手机上也能看进度，
+而且不会半途掐断，也就没有这些残留。
+```
+
+干净目录里跑超时命令，则只报一句「工作目录没有留下新增文件」——不误报。
+
+> 进程层面本来就有兜底：bash 执行器是 `managed-range SIGTERM→SIGKILL`
+> 升级，`graceMs` 默认 3 秒。实测无限循环被掐断后 `ps` 查不到任何残留。
+> 这一节补的是**磁盘**那一半。
 
 ### 实测
 
 ```bash
-$ tail -f /home/ecs-user/.dsh/web.log
-Error: 这条命令会长时间阻塞，改用 spine_run 派出去。
-命中规则：follow（跟随输出（-f），永不退出）
+$ sleep 5; echo hi
+Error: 等待本身不需要占着对话窗口 —— 用 spine_run 起一个后台终端等，等完它会叫你。
+命中规则：sleep（显式等待：属于睡面，不该占着对话）
 用法：spine_run({ cmd: "...", cwd: "...", name: "..." })
 
-$ sleep 30
-Error: ... 命中规则：sleep-long（长时间等待，没有看的必要）
+$ timeout 3 ls
+Error: 你在用 timeout 包裹命令，说明预期它耗时长；那就直接交给 spine。
+命中规则：timeout-wrapper（用 timeout 包裹说明预期耗时长）
 
-$ sleep 5     ✅ 放行
-$ git status  ✅ 放行
-$ cat a.json  ✅ 放行
+$ python3 -c "import time; time.sleep(20)"
+Error: 这条命令跑了 8000ms 还没结束，已掐断（不留后台 job）。
+改用 spine_run 派出去 —— 会撒手，完成时通知，手机上也能看进度。
+
+$ pnpm install        ✅ 放行（2 秒就完就正常返回，久了才被掐）
+$ cargo build         ✅ 放行（同上）
+$ tail -f log         ✅ 放行（8 秒后被掐，和别的命令一样）
+$ git status          ✅ 放行
+$ echo hi             ✅ 放行
 ```
 
-### 两条硬约束
+### 反射的硬约束
 
 1. **全同步，不 await** —— 每次工具调用都经过这里，加 IO 就是给所有操作加延迟
 2. **放行必须 `return next()`** —— waterfall 里不返回会掐断整条链，其他插件的判断全失效
 
-### 边界：宁可漏，不可错杀
+### 边界
 
-误拒一条真该同步跑的短命令，比漏掉一条长命令更烦人。所以：
+- `nohup sleep 30 &`（用户自己脱离/后台化了）→ 放行
+- 模型显式传 `run_in_background: true` → 放行（两道防线都让路，
+  它没有「前台等待」这回事）
 
-- `tail -n 20`（不跟随）→ 放行
-- `sleep 5` → 放行
-- `npm run build &`（用户自己后台化了）→ 放行
-- `timeout 10 pnpm i`（用户自己限时了）→ 放行
-- `pnpm test`（可能很快）→ 放行
+### 已知副作用
+
+反射是**纯字面量**匹配，不理解上下文。所以：
+
+- commit message / 文档里出现 `sleep`、`timeout` 字样，会让那条 `git commit` 被拒
+  —— 改用 `git commit -F <文件>`
+- heredoc 内容里出现这些词，同样会被拒
+
+这是刻意的取舍：反射要快、要可预测，宁可误拒（换个写法就行）。
 
 ### 关掉拦截（bash 本身永远可用）
 
@@ -246,7 +344,7 @@ config:
     enabled: false
 ```
 
-关掉后 bash 恢复原样：长命令照跑，超时转后台。
+关掉后反射和计时器一起失效：bash 恢复原样，长命令照跑，超时转后台。
 
 ## 自检：`spine_doctor`
 
