@@ -239,8 +239,51 @@ signal，`dispatch` 会把它和调用方 signal 融合），挂 `killAfterMs` �
 ```yaml
 config:
   guard:
-    killAfterMs: 8000   # 默认 8000；设 0 关闭第二道
+    killAfterMs: 8000   # 默认 8000；设 0 关闭计时器
 ```
+
+### 掐断之后：残留释放
+
+掐断解决「进程还在跑」，**没解决「磁盘上留下了什么」**。这是两个问题。
+
+实测（2026-11-25）：掐断一个 `git clone` 后目标目录留下了空壳，
+重跑同一条命令会被
+
+```
+fatal: destination path 'x' already exists and is not an empty directory.
+```
+
+直接挡死 —— 命令没跑完，重跑又进不去，人就卡在那里了。构建更隐蔽：
+半装的 `node_modules`、写了一半的 `target/`，下次基于半损状态继续，
+报错信息完全不相关。
+
+**做法是检测 + 告知，不是自动删。** 粗暴删除比残留更危险：
+
+- clone 的目标可能用户本来就有东西
+- 用户可能 `cd` 去了别处、或写的是 `~/data`
+- 删掉 `.cargo` / `target/` 要重新下几百 MB，比残留更慢
+
+所以：启动前给工作目录拍一层浅快照，掐断后再拍一次，比对出新增/变化的
+条目；命中 `.git` / `node_modules` / `target` / `dist` / `.venv` 这类
+「半成品标记」的重点标出来，并给出**可直接执行的清理命令**。
+
+```
+这条命令跑了 8000ms 还没结束，已掐断（进程本身已终止，不留后台 job）。
+
+⚠ 工作目录里留下了可能是半成品的条目：target
+  它们会让**重跑同一条命令**失败（例如 git 报 "already exists and is not an empty directory"，
+  或构建基于半损状态继续）。重跑前先清掉：
+    rm -rf /tmp/proj/target
+
+长任务改用 spine_run 派出去 —— 会撒手，完成时通知，手机上也能看进度，
+而且不会半途掐断，也就没有这些残留。
+```
+
+干净目录里跑超时命令，则只报一句「工作目录没有留下新增文件」——不误报。
+
+> 进程层面本来就有兜底：bash 执行器是 `managed-range SIGTERM→SIGKILL`
+> 升级，`graceMs` 默认 3 秒。实测无限循环被掐断后 `ps` 查不到任何残留。
+> 这一节补的是**磁盘**那一半。
 
 ### 实测
 
